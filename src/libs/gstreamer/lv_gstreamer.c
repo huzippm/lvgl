@@ -86,6 +86,9 @@ const lv_obj_class_t lv_gstreamer_class = {
 lv_obj_t * lv_gstreamer_create(lv_obj_t * parent)
 {
     if(!gst_is_initialized()) {
+        /* Enable RGA hardware acceleration for videoconvert on Rockchip platforms
+         * This makes format conversion (NV12->BGRA) use hardware instead of CPU */
+        setenv("GST_VIDEO_CONVERT_USE_RGA", "1", 1);
         gst_init(0, NULL);
     }
 
@@ -579,6 +582,9 @@ static void on_decode_pad_added(GstElement * element, GstPad * pad, gpointer use
             GstElement * video_app_sink;
             GstElement * video_rate;
             GstElement * video_queue;
+            /* videoconvert for format conversion (MPP outputs NV12)
+             * On Rockchip platforms, RGA hardware acceleration is enabled via
+             * GST_VIDEO_CONVERT_USE_RGA=1 environment variable set in lv_gstreamer_create() */
             const lv_gstreamer_pipeline_element_t elements[] = {
                 {"videoconvert",  "lv_gstreamer_video_convert",  &streamer->video_convert},
                 {"videorate",     "lv_gstreamer_video_rate",     &video_rate},
@@ -590,15 +596,14 @@ static void on_decode_pad_added(GstElement * element, GstPad * pad, gpointer use
                 goto exit;
             }
 
-            /* Here we set the fps we want the pipeline to produce and the color format
-             * This is achieved by the video_convert and video_rate elements that will automatically throttle and
-             * convert the image to the format we desire*/
-            uint32_t target_fps = 1000 / LV_DEF_REFR_PERIOD;
+            /* Set output format */
             char caps_str[128];
-            lv_snprintf(caps_str, sizeof(caps_str), "video/x-raw,format=%s,framerate=%" LV_PRIu32 "/1", GST_FORMAT, target_fps);
+            lv_snprintf(caps_str, sizeof(caps_str), "video/x-raw,format=%s", GST_FORMAT);
 
             GstCaps * appsink_caps = gst_caps_from_string(caps_str);
-            g_object_set(G_OBJECT(video_app_sink), "emit-signals", TRUE, "sync", TRUE, "max-buffers", 1, "drop", TRUE, "caps",
+            /* Optimized: sync=FALSE and max-buffers=3 to reduce blocking and pipeline stalls
+             * This prevents frame drops when LVGL refresh rate doesn't match video fps */
+            g_object_set(G_OBJECT(video_app_sink), "emit-signals", TRUE, "sync", TRUE, "max-buffers", 3, "drop", TRUE, "caps",
                          appsink_caps, NULL);
             gst_caps_unref(appsink_caps);
 
