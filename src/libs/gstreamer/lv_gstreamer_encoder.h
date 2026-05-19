@@ -149,20 +149,23 @@ int lv_gstreamer_encoder_start_ex(lv_gstreamer_encoder_t * enc,
                                    lv_encoder_transfer_mode_t mode);
 
 /**
- * Extended frame push with transfer mode control
+ * Extended frame push with transfer mode control and timestamp
  * Handles DMA-BUF fd according to transfer mode setting
+ * Uses V4L2 timestamp for accurate PTS calculation
  *
  * @param enc Encoder handle (must be started with start_ex)
  * @param input Input data - either dmabuf_fd pointer or memory pointer
  * @param width Frame width
  * @param height Frame height
  * @param format Input format
+ * @param timestamp_us Frame timestamp in microseconds (from V4L2 buf.timestamp)
  * @return 0 on success, negative on error
  */
 int lv_gstreamer_encoder_push_frame_ex(lv_gstreamer_encoder_t * enc,
                                         const void * input,
                                         int width, int height,
-                                        int format);
+                                        int format,
+                                        uint64_t timestamp_us);
 
 /* ============================================================================
  * Legacy Interface (Backward Compatibility)

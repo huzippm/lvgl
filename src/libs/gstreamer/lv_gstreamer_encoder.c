@@ -60,7 +60,7 @@ struct lv_gstreamer_encoder_s {
     bool use_dmabuf;
     lv_encoder_transfer_mode_t transfer_mode;  /* DMA-BUF handling mode */
     uint64_t frame_count;
-    uint64_t start_time;
+    uint64_t start_pts;  /**< First frame timestamp in microseconds (V4L2 timestamp) */
 
     /* For DMA-BUF mode */
     int current_dmabuf_fd;
@@ -201,7 +201,7 @@ int lv_gstreamer_encoder_start_buffer(lv_gstreamer_encoder_t * enc)
     enc->is_recording = true;
     enc->use_dmabuf = false;
     enc->frame_count = 0;
-    enc->start_time = g_get_real_time();
+    enc->start_pts = 0;  /* Will be set from first frame's V4L2 timestamp */
 
     pthread_mutex_unlock(&enc->mutex);
     return 0;
@@ -242,7 +242,7 @@ int lv_gstreamer_encoder_start_dmabuf(lv_gstreamer_encoder_t * enc)
     enc->is_recording = true;
     enc->use_dmabuf = true;
     enc->frame_count = 0;
-    enc->start_time = g_get_real_time();
+    enc->start_pts = 0;  /* Will be set from first frame's V4L2 timestamp */
 
     pthread_mutex_unlock(&enc->mutex);
     return 0;
@@ -963,20 +963,21 @@ int lv_gstreamer_encoder_start_ex(lv_gstreamer_encoder_t * enc,
 
     enc->is_recording = true;
     enc->frame_count = 0;
-    enc->start_time = g_get_real_time();
+    enc->start_pts = 0;  /* Will be set from first frame's V4L2 timestamp */
 
     pthread_mutex_unlock(&enc->mutex);
     return 0;
 }
 
 /**
- * Extended frame push with transfer mode handling
- * Internal implementation that handles push directly without calling other functions
+ * Extended frame push with transfer mode handling and timestamp
+ * Uses V4L2 timestamp for accurate PTS calculation
  */
 int lv_gstreamer_encoder_push_frame_ex(lv_gstreamer_encoder_t * enc,
                                         const void * input,
                                         int width, int height,
-                                        int format)
+                                        int format,
+                                        uint64_t timestamp_us)
 {
     if(!enc || !input) return -1;
 
@@ -1053,11 +1054,26 @@ int lv_gstreamer_encoder_push_frame_ex(lv_gstreamer_encoder_t * enc,
         return -1;
     }
 
-    /* Set timestamp */
-    GST_BUFFER_PTS(buffer) = gst_util_uint64_scale(enc->frame_count,
-                                                    GST_SECOND,
-                                                    enc->config.fps);
-    GST_BUFFER_DTS(buffer) = GST_BUFFER_PTS(buffer);
+    /* Set timestamp using V4L2 timestamp (microseconds -> nanoseconds) */
+    /* First frame establishes the baseline (start_pts) */
+    if(enc->frame_count == 0) {
+        enc->start_pts = timestamp_us;
+    }
+
+    /* Calculate PTS relative to first frame (in nanoseconds) */
+    /* Note: V4L2 timestamp uses CLOCK_MONOTONIC, should be monotonically increasing.
+     *       But add protection for potential timestamp regression (driver bug, etc.) */
+    uint64_t pts_ns;
+    if(timestamp_us >= enc->start_pts) {
+        pts_ns = (timestamp_us - enc->start_pts) * 1000ULL;  /* us -> ns */
+    }
+    else {
+        /* Timestamp regression detected - use minimum interval to avoid negative PTS */
+        pts_ns = enc->frame_count * GST_SECOND / enc->config.fps;
+    }
+
+    GST_BUFFER_PTS(buffer) = pts_ns;
+    GST_BUFFER_DTS(buffer) = pts_ns;
 
     enc->frame_count++;
     GstElement * src = enc->src;
