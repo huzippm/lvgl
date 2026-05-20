@@ -24,6 +24,7 @@
 #include <sys/ioctl.h>
 #include <errno.h>
 #include <linux/dma-buf.h>  /* For DMA_BUF_IOCTL_SYNC */
+#include <time.h>          /* For clock_gettime fallback */
 
 /* Simple logging macros for debug */
 #define ENC_LOG(fmt, ...) g_print("[encoder] " fmt "\n", ##__VA_ARGS__)
@@ -60,7 +61,15 @@ struct lv_gstreamer_encoder_s {
     bool use_dmabuf;
     lv_encoder_transfer_mode_t transfer_mode;  /* DMA-BUF handling mode */
     uint64_t frame_count;
-    uint64_t start_pts;  /**< First frame timestamp in microseconds (V4L2 timestamp) */
+
+    /* PTS calculation - V4L2 timestamp with system clock fallback */
+    uint64_t start_pts;          /**< First frame timestamp (V4L2) */
+    uint64_t last_timestamp_us;  /**< Last frame V4L2 timestamp (for detecting stale timestamps) */
+    uint64_t start_system_ns;    /**< System clock start time (CLOCK_MONOTONIC, nanoseconds) */
+    uint64_t last_system_ns;     /**< Last frame system clock time (for measuring actual fps) */
+    uint64_t pts_accumulator_ns; /**< Accumulated PTS for smooth monotonic increase */
+    bool use_system_clock;       /**< True if using system clock instead of V4L2 timestamp */
+    int timestamp_stale_count;   /**< Count of frames with identical V4L2 timestamps */
 
     /* For DMA-BUF mode */
     int current_dmabuf_fd;
@@ -75,9 +84,6 @@ struct lv_gstreamer_encoder_s {
 
 static GstElement * create_h264_pipeline(lv_gstreamer_encoder_t * enc, bool use_dmabuf);
 static GstElement * create_dmabuf_h264_pipeline(lv_gstreamer_encoder_t * enc);
-static GstElement * create_jpeg_pipeline(const char * filepath, int width, int height, int quality);
-static void on_encoder_eos(GstBus * bus, GstMessage * msg, gpointer data);
-static void on_encoder_error(GstBus * bus, GstMessage * msg, gpointer data);
 static int init_dmabuf_allocator(lv_gstreamer_encoder_t * enc);
 
 /**********************
@@ -963,7 +969,13 @@ int lv_gstreamer_encoder_start_ex(lv_gstreamer_encoder_t * enc,
 
     enc->is_recording = true;
     enc->frame_count = 0;
-    enc->start_pts = 0;  /* Will be set from first frame's V4L2 timestamp */
+    enc->start_pts = 0;
+    enc->last_timestamp_us = 0;
+    enc->start_system_ns = 0;
+    enc->last_system_ns = 0;
+    enc->pts_accumulator_ns = 0;
+    enc->use_system_clock = false;
+    enc->timestamp_stale_count = 0;
 
     pthread_mutex_unlock(&enc->mutex);
     return 0;
@@ -971,7 +983,13 @@ int lv_gstreamer_encoder_start_ex(lv_gstreamer_encoder_t * enc,
 
 /**
  * Extended frame push with transfer mode handling and timestamp
- * Uses V4L2 timestamp for accurate PTS calculation
+ *
+ * PTS calculation strategy:
+ * 1. Try V4L2 timestamp first (if timestamps are unique and increasing)
+ * 2. Fallback to system clock (CLOCK_MONOTONIC) if V4L2 timestamps are stale
+ *    (e.g., analog camera with broken timestamps)
+ *
+ * This ensures accurate video duration regardless of camera timestamp quality.
  */
 int lv_gstreamer_encoder_push_frame_ex(lv_gstreamer_encoder_t * enc,
                                         const void * input,
@@ -1054,26 +1072,68 @@ int lv_gstreamer_encoder_push_frame_ex(lv_gstreamer_encoder_t * enc,
         return -1;
     }
 
-    /* Set timestamp using V4L2 timestamp (microseconds -> nanoseconds) */
-    /* First frame establishes the baseline (start_pts) */
-    if(enc->frame_count == 0) {
-        enc->start_pts = timestamp_us;
-    }
+    /* === PTS Calculation with System Clock Fallback === */
 
-    /* Calculate PTS relative to first frame (in nanoseconds) */
-    /* Note: V4L2 timestamp uses CLOCK_MONOTONIC, should be monotonically increasing.
-     *       But add protection for potential timestamp regression (driver bug, etc.) */
+    /* Get current system clock time */
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t current_system_ns = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+
     uint64_t pts_ns;
-    if(timestamp_us >= enc->start_pts) {
-        pts_ns = (timestamp_us - enc->start_pts) * 1000ULL;  /* us -> ns */
+    uint64_t frame_interval_ns = 0;
+
+    /* First frame initialization */
+    if(enc->frame_count == 0) {
+        enc->start_system_ns = current_system_ns;
+        enc->last_system_ns = current_system_ns;
+        enc->start_pts = timestamp_us;
+        enc->last_timestamp_us = timestamp_us;
+        enc->timestamp_stale_count = 0;
+        enc->use_system_clock = false;
+        enc->pts_accumulator_ns = 0;
+        pts_ns = 0;
     }
     else {
-        /* Timestamp regression detected - use minimum interval to avoid negative PTS */
-        pts_ns = enc->frame_count * GST_SECOND / enc->config.fps;
+        /* Calculate actual frame interval from system clock */
+        frame_interval_ns = current_system_ns - enc->last_system_ns;
+        enc->last_system_ns = current_system_ns;
+
+        /* Detect stale V4L2 timestamps */
+        if(timestamp_us == enc->last_timestamp_us) {
+            enc->timestamp_stale_count++;
+            if(enc->timestamp_stale_count >= 3 && !enc->use_system_clock) {
+                enc->use_system_clock = true;
+            }
+        }
+        else {
+            enc->timestamp_stale_count = 0;
+        }
+        enc->last_timestamp_us = timestamp_us;
+
+        /* Calculate PTS */
+        if(enc->use_system_clock) {
+            /* System clock mode: accumulate frame intervals for accurate duration */
+            enc->pts_accumulator_ns += frame_interval_ns;
+            pts_ns = enc->pts_accumulator_ns;
+        }
+        else {
+            /* V4L2 timestamp mode */
+            if(timestamp_us > enc->start_pts) {
+                pts_ns = (timestamp_us - enc->start_pts) * 1000ULL;
+            }
+            else {
+                /* Timestamp not increasing - fallback to frame interval accumulator */
+                enc->pts_accumulator_ns += frame_interval_ns;
+                pts_ns = enc->pts_accumulator_ns;
+            }
+        }
     }
 
+    /* Set PTS, DTS, and Duration */
     GST_BUFFER_PTS(buffer) = pts_ns;
     GST_BUFFER_DTS(buffer) = pts_ns;
+    GST_BUFFER_DURATION(buffer) = frame_interval_ns > 0 ?
+                                    frame_interval_ns : GST_SECOND / enc->config.fps;
 
     enc->frame_count++;
     GstElement * src = enc->src;
@@ -1278,33 +1338,6 @@ static GstElement * create_h264_pipeline(lv_gstreamer_encoder_t * enc, bool use_
     ENC_LOG("H264 pipeline created: appsrc(NV12) -> videoconvert -> mpph264enc -> mp4");
 
     return pipeline;
-}
-
-static void on_encoder_eos(GstBus * bus, GstMessage * msg, gpointer data)
-{
-    (void)bus;
-    (void)msg;
-    lv_gstreamer_encoder_t * enc = (lv_gstreamer_encoder_t *)data;
-    if(enc) {
-        enc->is_recording = false;
-    }
-}
-
-static void on_encoder_error(GstBus * bus, GstMessage * msg, gpointer data)
-{
-    (void)bus;
-    GError * err;
-    gchar * debug;
-
-    gst_message_parse_error(msg, &err, &debug);
-    g_printerr("Encoder error: %s\n", err->message);
-    g_error_free(err);
-    g_free(debug);
-
-    lv_gstreamer_encoder_t * enc = (lv_gstreamer_encoder_t *)data;
-    if(enc) {
-        enc->is_recording = false;
-    }
 }
 
 #endif /* LV_USE_GSTREAMER */
